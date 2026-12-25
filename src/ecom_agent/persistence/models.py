@@ -288,9 +288,12 @@ class InventoryLot(Fact):
     warehouse = mapped_column(sa.Text, nullable=False)
     scope = mapped_column(sa.Text, nullable=False)
     batch_key = mapped_column(sa.Text, nullable=False)
+    book_qty = mapped_column(sa.Numeric(20, 6), nullable=False)
     on_hand = mapped_column(sa.Numeric(20, 6), nullable=False)
     available = mapped_column(sa.Numeric(20, 6), nullable=False)
+    reserved = mapped_column(sa.Numeric(20, 6), nullable=False, server_default="0")
     defective = mapped_column(sa.Numeric(20, 6), nullable=True)
+    unavailable_other = mapped_column(sa.Numeric(20, 6), nullable=True)
 
 
 class InboundLine(Fact):

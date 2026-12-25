@@ -1,11 +1,14 @@
 """Offline identity and SC-T1 job API. No external systems are called."""
-from datetime import date
+from datetime import date, timedelta
+import csv
+import io
+import json
 from functools import lru_cache
 from secrets import compare_digest
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import select, text
@@ -18,6 +21,9 @@ from ecom_agent.persistence import models as m
 from ecom_agent.persistence.access import active_roles
 from ecom_agent.persistence.database import database_engine
 from ecom_agent.shared.config import Settings
+from ecom_agent.contexts.supply_chain.decision import inventory_health, inbound_totals, replenishment_health, sales_velocity
+from ecom_agent.contexts.supply_chain.supplier_selection import compare_quotes
+from ecom_agent.contexts.supply_chain.procurement_plan import procurement_scenarios
 
 router = APIRouter()
 prefix = "/platform/v1"
@@ -94,6 +100,58 @@ class Review(BaseModel, extra="forbid"):
     reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
 
 
+class HealthInput(BaseModel, extra="forbid"):
+    sku: str = Field(min_length=1)
+    as_of: date
+    coverage_start: date | None = None
+    sales_lines: list[dict] = Field(default_factory=list)
+    inventory_rows: list[dict] = Field(default_factory=list)
+    inbound_rows: list[dict] = Field(default_factory=list)
+    lead_days: int | None = Field(default=None, ge=0)
+    safety_days: int | None = Field(default=None, ge=0)
+    moq: int | None = Field(default=None, ge=0)
+    carton_qty: int | None = Field(default=None, gt=0)
+    unit_cost: float | None = Field(default=None, ge=0)
+    currency: str | None = None
+    budget: float | None = Field(default=None, gt=0)
+
+
+class QuoteInput(BaseModel, extra="forbid"):
+    quote_key: str | None = None
+    supplier_key: str | None = None
+    sku: str
+    unit_price: float | None = Field(default=None, ge=0)
+    currency: str | None = None
+    moq: int | None = Field(default=None, ge=0)
+    lead_days: int | None = Field(default=None, ge=0)
+    valid_from: date | None = None
+    valid_to: date | None = None
+    enabled: bool | None = None
+    compliance: str | None = None
+    quality_note: str | None = None
+    quality_verified: bool = False
+
+
+class QuoteComparison(BaseModel, extra="forbid"):
+    store_id: UUID
+    as_of: date
+    currency: Literal["CNY"] = "CNY"
+    quotes: list[QuoteInput]
+
+
+class ProcurementScenarioInput(BaseModel, extra="forbid"):
+    store_id: UUID
+    sku: str = Field(min_length=1)
+    as_of: date
+    daily_avg: float = Field(gt=0)
+    safety_days: int = Field(ge=0)
+    inventory_rows: list[dict] = Field(default_factory=list)
+    inbound_rows: list[dict] = Field(default_factory=list)
+    carton_qty: int = Field(gt=0)
+    budget: float = Field(gt=0)
+    quotes: list[QuoteInput]
+
+
 def summary(run):
     return {k: getattr(run, k) for k in (
         "id", "module", "store_id", "as_of", "state", "revision", "attempt",
@@ -102,7 +160,7 @@ def summary(run):
 
 @router.get("/health/ready")
 def ready(db: DB):
-    if db.scalar(text("SELECT version_num FROM alembic_version")) != "0001":
+    if db.scalar(text("SELECT version_num FROM alembic_version")) != "0003":
         raise HTTPException(503)
     return {"database": "ready", "worker": "not_monitored"}
 
@@ -115,6 +173,49 @@ def me(db: DB, actor: Actor):
     return {"user_id": actor, "stores": [
         {"id": s.id, "name": s.name, "roles": sorted(active_roles(db, s.id, actor))}
         for s in stores]}
+
+
+@router.post(prefix + "/supply-chain/health")
+def supply_chain_health(body: HealthInput, db: DB, actor: Actor):
+    """Read-only health calculation from normalized facts or offline fixtures."""
+    stores = db.scalars(select(m.Store).join(m.Membership, m.Membership.store_id == m.Store.id)
+                        .where(m.Membership.user_id == actor, m.Membership.active, m.Store.active)).all()
+    if not stores:
+        raise HTTPException(404)
+    velocity = sales_velocity(body.sales_lines, sku=body.sku, as_of=body.as_of,
+                              coverage_start=body.coverage_start)
+    daily = velocity[30]["daily_avg"]
+    required = (body.lead_days, body.safety_days, body.moq, body.carton_qty)
+    if any(value is None for value in required):
+        return {"status": "blocked", "reason": "missing_replenishment_parameters", "sales": velocity}
+    inbound = inbound_totals(body.inbound_rows, sku=body.sku,
+                             target_arrival_date=body.as_of + timedelta(days=body.lead_days), complete=True)
+    inventory = inventory_health(body.inventory_rows, sku=body.sku)
+    result = replenishment_health(sku=body.sku, as_of=body.as_of, daily_avg=daily,
+                                  lead_days=body.lead_days, safety_days=body.safety_days,
+                                  inventory=inventory, inbound=inbound, moq=body.moq,
+                                  carton_qty=body.carton_qty, unit_cost=body.unit_cost,
+                                  currency=body.currency, budget=body.budget)
+    return {"sales": velocity, "result": result}
+
+
+@router.post(prefix + "/supply-chain/suppliers/compare")
+def supplier_comparison(body: QuoteComparison, db: DB, actor: Actor):
+    permit(db, body.store_id, actor, "planner", "buyer", "viewer", "approver")
+    return compare_quotes([quote.model_dump() for quote in body.quotes],
+                          as_of=body.as_of, currency=body.currency)
+
+
+@router.post(prefix + "/supply-chain/procurement-scenarios")
+def procurement_scenario_view(body: ProcurementScenarioInput, db: DB, actor: Actor):
+    permit(db, body.store_id, actor, "planner", "buyer", "viewer", "approver")
+    inventory = inventory_health(body.inventory_rows, sku=body.sku)
+    return procurement_scenarios(
+        as_of=body.as_of, sku=body.sku, daily_avg=body.daily_avg,
+        safety_days=body.safety_days, inventory=inventory,
+        inbound_rows=body.inbound_rows, carton_qty=body.carton_qty,
+        quotes=[quote.model_dump() for quote in body.quotes], budget=body.budget,
+    )
 
 
 @router.post(prefix + "/runs", status_code=202)
@@ -171,6 +272,32 @@ def results(run_id: UUID, db: DB, actor: Actor):
                  review_version=r.review_version, next_action=r.next_action,
                  evidence=list(db.scalars(select(m.Evidence.id).where(m.Evidence.result_id == r.id))))
             for r in db.scalars(select(m.Result).where(m.Result.run_id == run.id))]
+
+
+@router.get(prefix + "/runs/{run_id}/results/export")
+def export_results(run_id: UUID, db: DB, actor: Actor):
+    run = fetch(db, actor, run_id)
+    if run.state != "finished":
+        raise HTTPException(409)
+    rows = db.scalars(select(m.Result).where(
+        m.Result.store_id == run.store_id, m.Result.run_id == run.id
+    ).order_by(m.Result.object_key, m.Result.id)).all()
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(["run_id", "as_of", "object_key", "status", "metrics_json",
+                     "reason_codes", "missing_fields", "next_action", "explanation"])
+    for result in rows:
+        writer.writerow([str(run.id), run.as_of.isoformat(), result.object_key, result.status,
+                         json.dumps(result.metrics, ensure_ascii=False, sort_keys=True),
+                         "|".join(result.reason_codes or []), "|".join(result.missing_fields or []),
+                         result.next_action or "", result.explanation or ""])
+    db.add(m.AuditEvent(store_id=run.store_id, run_id=run.id, actor=str(actor),
+                        action="export_results", request_id=uuid4().hex, outcome="ok",
+                        details={"format": "csv", "row_count": len(rows)}))
+    db.commit()
+    content = "\ufeff" + output.getvalue()
+    return Response(content=content, media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="supply-chain-{run.id}.csv"'})
 
 
 @router.get(prefix + "/runs/{run_id}/evidence/{evidence_id}")

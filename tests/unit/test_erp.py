@@ -1,5 +1,6 @@
 import httpx
 import pytest
+from decimal import Decimal
 
 from ecom_agent.adapters.erp import Connection, ERPError, connect
 from ecom_agent.adapters.erp_demo import demo
@@ -37,7 +38,7 @@ def test_demo_pages():
         stock = collect(erp, "inventory", "shop", size=1)
         products = collect(erp, "products", "shop", size=1)
     assert stock["is_demo"] and len(stock["records"]) == 2
-    assert stock["records"]["1"]["on_hand"] == "35"
+    assert stock["records"]["1"]["on_hand"] == Decimal("35")
     assert products["records"]["2"]["carton_qty"] == 12
 
 

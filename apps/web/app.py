@@ -33,6 +33,20 @@ def api(path, *, body=None, key=None):
     st.stop()
 
 
+def export_api(path):
+    headers = {"Authorization": "Bearer " + cfg.demo_token.get_secret_value()}
+    try:
+        response = httpx.get(str(cfg.api_url).rstrip("/") + "/platform/v1/" + path,
+                             headers=headers, timeout=10, trust_env=False)
+        if response.is_success:
+            return response.content
+        st.error({401: "开发令牌无效", 403: "没有导出权限", 404: "记录不存在或无权查看",
+                  409: "任务尚未完成"}.get(response.status_code, "导出服务未就绪"))
+    except httpx.HTTPError:
+        st.error("无法连接导出服务，请稍后重试。")
+    return None
+
+
 def overview():
     st.caption("经营样例 · 截至 2026-12-01 · USD")
     days = st.segmented_control("销售周期", [7, 14], default=7, format_func=lambda x: f"近 {x} 天") or 7
@@ -64,6 +78,13 @@ def show_run(rid):
     if run["state"] != "finished":
         st.button("刷新进度", icon=":material/refresh:")
         return
+    export_key = "export_csv_" + rid
+    if st.button("生成结果 CSV", icon=":material/download:", key="export_btn_" + rid):
+        state[export_key] = export_api(path + "/results/export")
+    if state.get(export_key):
+        st.download_button("下载供应链结果 CSV", data=state[export_key],
+                           file_name=f"supply-chain-{rid}.csv", mime="text/csv",
+                           icon=":material/download:", key="download_btn_" + rid)
     for result in api(path + "/results"):
         metrics = result["metrics"]
         a, b, c = st.columns(3)
@@ -126,6 +147,65 @@ def supply():
             poll()
         else:
             show_run(rid)
+
+    st.divider()
+    st.subheader("供应商报价比较")
+    st.caption("离线演示报价 · 用于展示筛选与评分口径，不代表 ERP 报价")
+    with st.form("supplier-comparison"):
+        col_a, col_b = st.columns(2)
+        with col_a:
+            price_a = st.number_input("供应商 A 单价（CNY）", min_value=0.01, value=39.0, step=1.0)
+            lead_a = st.number_input("供应商 A 交期（天）", min_value=1, value=20)
+            moq_a = st.number_input("供应商 A MOQ", min_value=1, value=24)
+        with col_b:
+            price_b = st.number_input("供应商 B 单价（CNY）", min_value=0.01, value=42.0, step=1.0)
+            lead_b = st.number_input("供应商 B 交期（天）", min_value=1, value=14)
+            moq_b = st.number_input("供应商 B MOQ", min_value=1, value=48)
+        quality_verified = st.checkbox("演示数据的质量记录已核验", value=True)
+        compare = st.form_submit_button("比较报价", type="primary")
+    if compare:
+        quotes = []
+        for key, price, lead, moq in (("SUP-A", price_a, lead_a, moq_a),
+                                      ("SUP-B", price_b, lead_b, moq_b)):
+            quotes.append({"quote_key": f"DEMO-{key}", "supplier_key": key,
+                           "sku": "DEMO-01", "unit_price": price, "currency": "CNY",
+                           "moq": moq, "lead_days": lead, "valid_from": str(cfg.demo_as_of),
+                           "valid_to": None, "enabled": True, "compliance": "ok",
+                           "quality_note": None, "quality_verified": quality_verified})
+        comparison = api("supply-chain/suppliers/compare", body={
+            "store_id": str(store), "as_of": str(cfg.demo_as_of),
+            "currency": "CNY", "quotes": quotes})
+        state["supplier_quotes"] = quotes
+        if comparison["ranked"]:
+            for index, item in enumerate(comparison["ranked"], start=1):
+                st.metric(f"第 {index} 名 · {item['supplier_key']}",
+                          f"{item['score']:.1f} 分",
+                          f"{item['unit_price']} CNY · {item['lead_days']} 天 · MOQ {item['moq']}")
+                st.caption("分项：价格 {price:.1f}、交期 {lead:.1f}、质量 {quality:.1f}、MOQ {moq:.1f}".format(
+                    price=item["component_scores"]["price"], lead=item["component_scores"]["lead"],
+                    quality=item["component_scores"]["quality"], moq=item["component_scores"]["moq"]))
+        else:
+            st.warning("没有可评分的报价；请核实合规、有效期、币种和质量记录。")
+
+    if state.get("supplier_quotes") and st.button("生成采购建议情景", icon=":material/route:"):
+        scenarios = api("supply-chain/procurement-scenarios", body={
+            "store_id": str(store), "sku": "DEMO-01", "as_of": str(cfg.demo_as_of),
+            "daily_avg": 10, "safety_days": 2, "carton_qty": 12, "budget": 10000,
+            "inventory_rows": [{"sku": "DEMO-01", "scope": "local", "available": 35,
+                                "reserved": 0, "defective": 0, "unavailable_other": 0}],
+            "inbound_rows": [{"movement_key": "demo:inbound-1", "line_key": "1",
+                              "sku": "DEMO-01", "eta": "2026-12-08", "sent_qty": 15,
+                              "received_qty": 0, "state": "in_transit"}],
+            "quotes": state["supplier_quotes"]})
+        st.subheader("采购建议情景（人工复核）")
+        st.info("平台仅生成建议，不创建采购单；实际采购须在 ERP 中由人员执行。")
+        for item in scenarios.get("scenarios", []):
+            st.write(f"{item['supplier_key']} · {item['recommendation']}")
+            a, b, c, d = st.columns(4)
+            a.metric("建议量", f"{item['suggested_qty']} 件")
+            b.metric("货值", f"{item['cargo_value']} CNY")
+            c.metric("目标到仓", str(item['target_arrival_date']))
+            d.metric("审批路由", item['approval_route'] or "待核")
 
 
 def tasks():

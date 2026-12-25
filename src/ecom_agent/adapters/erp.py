@@ -100,6 +100,18 @@ class Reader:
         allowed = {"limit", "offset"} if resource in PAGED else set()
         if resource == "inventory":
             allowed |= {"inventory_scope", "store_id"}
+        if resource == "stock/balances":
+            allowed |= {"warehouse_name"}
+        if resource == "products":
+            allowed |= {"sku"}
+        if resource == "sales-orders":
+            allowed |= {"date_from", "date_to", "store_name", "site"}
+        if resource == "supplier-quotes":
+            allowed |= {"sku", "supplier_code", "quote_no", "history"}
+        if resource == "replenishment":
+            allowed |= {"sku", "store_name", "date_from", "date_to"}
+        if resource in {"stock/transfers", "purchase-orders", "shipments"}:
+            allowed |= {"store_id", "store_name", "date_from", "date_to", "status"}
         if resource == "sales-report":
             allowed |= {"kind", "granularity", "site", "date_from", "date_to"}
         if params.keys() - allowed:
